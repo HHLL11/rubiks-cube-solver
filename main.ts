@@ -285,6 +285,35 @@ const pruneTS = bfsPrune(2187, 495, T.twistMove, T.sliceMove, 18);
 const pruneFS = bfsPrune(2048, 495, T.flipMove, T.sliceMove, 18);
 const pruneCS = bfsPrune(40320, 24, T.cornerMove, T.slicePermMove, 10);
 const pruneES = bfsPrune(40320, 24, T.udMove, T.slicePermMove, 10);
+// Corner-permutation tables over all 18 moves: the move table, the BFS
+// distance to solved corners (an admissible remaining-distance bound), and
+// the BFS distance over phase-2 moves only (a lower bound on the phase-2
+// length of any leaf below the current node, used to order the search).
+const cornerMove18 = new Int32Array(40320 * 18);
+{
+  const solved = { cp: [0,1,2,3,4,5,6,7], co: [0,0,0,0,0,0,0,0], ep: [0,1,2,3,4,5,6,7,8,9,10,11], eo: [0,0,0,0,0,0,0,0,0,0,0,0] };
+  for (let c = 0; c < 40320; c++) {
+    const cube = { ...solved, cp: permUnrank(c, 8) };
+    for (let m = 0; m < 18; m++) cornerMove18[c * 18 + m] = permRank(applyMove(cube, MOVES[m]).cp, 8);
+  }
+}
+function bfsDist(size, moveTable, moves) {
+  const dist = new Uint8Array(size).fill(255);
+  dist[0] = 0;
+  let frontier = [0];
+  for (let d = 1; frontier.length > 0; d++) {
+    const next = [];
+    for (const c of frontier) for (let m = 0; m < moves; m++) {
+      const nc = moveTable[c * moves + m];
+      if (dist[nc] === 255) { dist[nc] = d; next.push(nc); }
+    }
+    frontier = next;
+  }
+  return dist;
+}
+const cornerDist18 = bfsDist(40320, cornerMove18, 18);
+const cornerDistP2 = bfsDist(40320, T.cornerMove, 10);
+
 const P2FACE = T.P2.map(moveFace);
 
 // ------------------------------------------------------------------- search
@@ -349,6 +378,7 @@ const p2E = Array.from({ length: 19 }, () => new Int32Array(10));
 const p2S = Array.from({ length: 19 }, () => new Int16Array(10));
 
 // One two-phase search on cube `root`; improves ctx.best / ctx.solution.
+// Used as the quick upper-bound pass.
 function searchView(root, ctx) {
   const t0 = twistOf(root.co), f0 = flipOf(root.eo), s0 = sliceOf(root.ep);
   const hRoot = Math.max(pruneTS[t0 * 495 + s0], pruneFS[f0 * 495 + s0]);
@@ -360,10 +390,6 @@ function searchView(root, ctx) {
     const lb2 = Math.max(pruneCS[c * 24 + s], pruneES[e * 24 + s]);
     if (d1 + lb2 >= ctx.best) return;
     let sol2 = solvePhase2(c, e, s, ctx.best - d1 - 1, ctx);
-    // The guided phase-2 search returns the first solution under its bound,
-    // not the shortest for this leaf. Retry the same leaf under a bound one
-    // move tighter while it keeps improving; each retry is guided, so a
-    // shorter solution is found quickly when one exists.
     for (let retry = 0; retry < 3 && sol2 !== null && sol2.length > lb2 && !ctx.abort; retry++) {
       const shorter = solvePhase2(c, e, s, sol2.length - 1, ctx);
       if (shorter === null) break;
@@ -395,6 +421,53 @@ function searchView(root, ctx) {
   }
 }
 
+// Optimal phase-2 search (IDA* over the phase-2 pruning tables).
+function phase2Optimal(corner, ud, slicePerm, limit, ctx) {
+  const lb = Math.max(pruneCS[corner * 24 + slicePerm], pruneES[ud * 24 + slicePerm]);
+  if (lb > limit) return null;
+  const path = [];
+  const dfs = (c, e, s, rem, last, prev) => {
+    if (ctx.abort) return false;
+    if (++ctx.nodes > ctx.budget) { ctx.abort = true; return false; }
+    if (c === 0 && e === 0 && s === 0) return true;
+    if (rem === 0) return false;
+    const depth = path.length;
+    const order = p2Ord[depth], childH = p2H[depth];
+    const oc = p2C[depth], oe = p2E[depth], os = p2S[depth];
+    let n = 0;
+    for (let j = 0; j < 10; j++) {
+      const f = P2FACE[j];
+      if (pruned(f, last, prev)) continue;
+      const nc = T.cornerMove[c * 10 + j], ne = T.udMove[e * 10 + j], ns = T.slicePermMove[s * 10 + j];
+      const h = Math.max(pruneCS[nc * 24 + ns], pruneES[ne * 24 + ns]);
+      if (h > rem - 1) continue;
+      order[n] = j; childH[n] = h; oc[n] = nc; oe[n] = ne; os[n] = ns; n++;
+    }
+    for (let i = 1; i < n; i++) {
+      const oj = order[i], oh = childH[i], ocv = oc[i], oev = oe[i], osv = os[i];
+      let k = i - 1;
+      while (k >= 0 && childH[k] > oh) {
+        order[k + 1] = order[k]; childH[k + 1] = childH[k]; oc[k + 1] = oc[k]; oe[k + 1] = oe[k]; os[k + 1] = os[k]; k--;
+      }
+      order[k + 1] = oj; childH[k + 1] = oh; oc[k + 1] = ocv; oe[k + 1] = oev; os[k + 1] = osv;
+    }
+    for (let i = 0; i < n; i++) {
+      const j = order[i];
+      path.push(T.P2[j]);
+      if (dfs(oc[i], oe[i], os[i], rem - 1, P2FACE[j], last)) return true;
+      path.pop();
+      if (ctx.abort) return false;
+    }
+    return false;
+  };
+  for (let d = lb; d <= limit; d++) {
+    path.length = 0;
+    if (dfs(corner, ud, slicePerm, d, -1, -1)) return path.slice();
+    if (ctx.abort) return null;
+  }
+  return null;
+}
+
 // Whole-cube rotations used to relabel the phase-1 axis.
 const ROT_X = [[1, 0, 0], [0, 0, -1], [0, 1, 0]]; // y -> z, z -> -y
 const ROT_Z = [[0, -1, 0], [1, 0, 0], [0, 0, 1]]; // x -> y, y -> -x
@@ -418,26 +491,156 @@ const VIEWS = [
   return { ...v, elem, back: faceMap(v.rot) };
 });
 
+function viewCubeOf(root, view) {
+  let cube = view.inv ? invertCube(root) : root;
+  if (view.elem) {
+    const elemInv = invertCube(view.elem);
+    cube = applyMove(applyMove(view.elem, cube), elemInv);
+  }
+  return cube;
+}
+
+function mapBack(view, sol) {
+  let out = sol.map((m) => view.back[moveFace(m)] * 3 + (m % 3));
+  if (view.inv) out = out.slice().reverse().map((m) => moveFace(m) * 3 + [2, 1, 0][m % 3]);
+  return out;
+}
+
+// Allowed phase-1 child moves for each (last face, previous face) pair,
+// precomputed so the enumeration loop does no pruning arithmetic.
+const CHILDREN = [];
+for (let last = -1; last < 6; last++) {
+  CHILDREN.push([]);
+  for (let prev = -1; prev < 6; prev++) {
+    const list = [];
+    for (let m = 0; m < 18; m++) if (!pruned(moveFace(m), last, prev)) list.push(m);
+    CHILDREN[last + 1].push(list);
+  }
+}
+
+// Enumerate phase-1 leaves of exact depth d1 in one view. Children are
+// visited in order of increasing corner phase-2 distance (then phase-1
+// distance), so a capped enumeration reaches leaves with small phase-2
+// lower bounds first. Nodes whose remaining distance to solved (bounded
+// below by the phase-1 and corner distances) cannot beat ctx.best are
+// pruned.
+const p1Ord = Array.from({ length: 13 }, () => new Int8Array(18));
+const p1LB = Array.from({ length: 13 }, () => new Int8Array(18));
+const p1T = Array.from({ length: 13 }, () => new Int16Array(18));
+const p1F = Array.from({ length: 13 }, () => new Int16Array(18));
+const p1S = Array.from({ length: 13 }, () => new Int16Array(18));
+const p1C = Array.from({ length: 13 }, () => new Int32Array(18));
+function collectLeaves(cube0, vi, d1, ctx, out, nodeCap) {
+  const TM = T.twistMove, FM = T.flipMove, SM = T.sliceMove;
+  const t0 = twistOf(cube0.co), f0 = flipOf(cube0.eo), s0 = sliceOf(cube0.ep), c0 = cornerOf(cube0.cp);
+  const path = [];
+  const epA = new Int8Array(12), epB = new Int8Array(12);
+  let nodes = 0;
+  let capped = false;
+  const dfs = (t, f, s, cc, depth, last, prev) => {
+    if (capped) return;
+    if (++nodes > nodeCap) { capped = true; return; }
+    ctx.nodes++;
+    if (depth === d1) {
+      if (t === 0 && f === 0 && s === 0) {
+        // Replay only the edge permutation along the path (ping-pong
+        // buffers, no allocation) to read the phase-2 edge coordinates.
+        epA.set(cube0.ep);
+        let src = epA, dst = epB;
+        for (const m of path) {
+          const mv = MOVES[m].ep;
+          for (let to = 0; to < 12; to++) dst[to] = src[mv[to]];
+          const tmp = src; src = dst; dst = tmp;
+        }
+        const e = udEdgeOf(src), sp = slicePermOf(src);
+        const lb2 = Math.max(pruneCS[cc * 24 + sp], pruneES[e * 24 + sp]);
+        if (d1 + lb2 < ctx.best) out.push({ vi, d1, path: path.slice(), c: cc, e, sp, lb2 });
+      }
+      return;
+    }
+    const h = Math.max(pruneTS[t * 495 + s], pruneFS[f * 495 + s]);
+    if (h > d1 - depth || depth + Math.max(h, cornerDist18[cc]) >= ctx.best) return;
+    const order = p1Ord[depth], lbs = p1LB[depth];
+    const ot = p1T[depth], of = p1F[depth], os = p1S[depth], oc = p1C[depth];
+    let n = 0;
+    for (const m of CHILDREN[last + 1][prev + 1]) {
+      const nt = TM[t * 18 + m], nf = FM[f * 18 + m], ns = SM[s * 18 + m], nc = cornerMove18[cc * 18 + m];
+      const ch = Math.max(pruneTS[nt * 495 + ns], pruneFS[nf * 495 + ns]);
+      if (ch > d1 - depth - 1 || depth + 1 + Math.max(ch, cornerDist18[nc]) >= ctx.best) continue;
+      order[n] = m; lbs[n] = ch; ot[n] = nt; of[n] = nf; os[n] = ns; oc[n] = nc; n++;
+    }
+    if (depth < 7) {
+      for (let i = 1; i < n; i++) {
+        const om = order[i], ol = lbs[i], otv = ot[i], ofv = of[i], osv = os[i], ocv = oc[i];
+        let k = i - 1;
+        while (k >= 0 && lbs[k] > ol) {
+          order[k + 1] = order[k]; lbs[k + 1] = lbs[k]; ot[k + 1] = ot[k]; of[k + 1] = of[k]; os[k + 1] = os[k]; oc[k + 1] = oc[k]; k--;
+        }
+        order[k + 1] = om; lbs[k + 1] = ol; ot[k + 1] = otv; of[k + 1] = ofv; os[k + 1] = osv; oc[k + 1] = ocv;
+      }
+    }
+    for (let i = 0; i < n; i++) {
+      const m = order[i];
+      path.push(m);
+      dfs(ot[i], of[i], os[i], oc[i], depth + 1, moveFace(m), last);
+      path.pop();
+      if (capped) return;
+    }
+  };
+  dfs(t0, f0, s0, c0, 0, -1, -1);
+  return nodes;
+}
+
 function solveCube(root, totalBudget) {
   if (isSolved(root)) return [];
-  const ctx = { best: 100, solution: null, nodes: 0, budget: totalBudget, abort: false };
-  const perView = Math.ceil(totalBudget / VIEWS.length);
-  for (const view of VIEWS) {
-    let cube = view.inv ? invertCube(root) : root;
-    if (view.elem) {
-      const elemInv = invertCube(view.elem);
-      cube = applyMove(applyMove(view.elem, cube), elemInv);
-    }
-    const viewCtx = { best: ctx.best, solution: null, nodes: 0, budget: perView, abort: false };
-    searchView(cube, viewCtx);
-    ctx.nodes += viewCtx.nodes;
+  const ctx = { best: 100, solution: null };
+  const viewCubes = VIEWS.map((v) => viewCubeOf(root, v));
+  // Pass A: quick upper bound from the guided two-phase search.
+  const ubPerView = 300000;
+  for (let vi = 0; vi < VIEWS.length; vi++) {
+    const viewCtx = { best: ctx.best, solution: null, nodes: 0, budget: ubPerView, abort: false };
+    searchView(viewCubes[vi], viewCtx);
     if (viewCtx.solution !== null && viewCtx.best < ctx.best) {
-      let sol = viewCtx.solution.map((m) => view.back[moveFace(m)] * 3 + (m % 3));
-      if (view.inv) sol = sol.slice().reverse().map((m) => moveFace(m) * 3 + [2, 1, 0][m % 3]);
       ctx.best = viewCtx.best;
-      ctx.solution = sol;
+      ctx.solution = mapBack(VIEWS[vi], viewCtx.solution);
     }
-    if (ctx.nodes >= totalBudget) break;
+  }
+  // Pass B: leaf-ordered two-phase search at phase-1 depths 11 and 12,
+  // where the guided pass most often stops short of the two-phase optimum.
+  // Leaves are sorted by their phase-2 lower bound and finished with the
+  // optimal phase-2 search. Depth-12 leaves are collected only in the
+  // three views whose depth-11 leaves look most promising.
+  const collectCtx = { best: ctx.best, nodes: 0 };
+  const p2Ctx = { nodes: 0, budget: 4000000, abort: false };
+  const processLeaves = (leaves) => {
+    leaves.sort((a, b) => (a.d1 + a.lb2) - (b.d1 + b.lb2) || a.d1 - b.d1 || a.vi - b.vi);
+    for (const leaf of leaves) {
+      if (leaf.d1 + leaf.lb2 >= ctx.best) break;
+      if (p2Ctx.nodes >= p2Ctx.budget) return;
+      p2Ctx.abort = false;
+      const sol2 = phase2Optimal(leaf.c, leaf.e, leaf.sp, ctx.best - leaf.d1 - 1, p2Ctx);
+      if (sol2 !== null && leaf.d1 + sol2.length < ctx.best) {
+        ctx.best = leaf.d1 + sol2.length;
+        ctx.solution = mapBack(VIEWS[leaf.vi], leaf.path.concat(sol2));
+        collectCtx.best = ctx.best;
+      }
+    }
+  };
+  const viewScore = new Array(VIEWS.length).fill(Infinity);
+  if (11 < ctx.best) {
+    const leaves = [];
+    for (let vi = 0; vi < VIEWS.length; vi++) collectLeaves(viewCubes[vi], vi, 11, collectCtx, leaves, 500000);
+    for (const leaf of leaves) viewScore[leaf.vi] = Math.min(viewScore[leaf.vi], leaf.d1 + leaf.lb2);
+    processLeaves(leaves);
+  }
+  if (12 < ctx.best && ctx.best > 18) {
+    const ranked = VIEWS.map((_, vi) => vi).sort((a, b) => viewScore[a] - viewScore[b] || a - b).slice(0, 3);
+    for (const vi of ranked) {
+      const leaves = [];
+      collectLeaves(viewCubes[vi], vi, 12, collectCtx, leaves, 700000);
+      processLeaves(leaves);
+      if (p2Ctx.nodes >= p2Ctx.budget) break;
+    }
   }
   return ctx.solution ?? [];
 }
@@ -476,7 +679,7 @@ function simplify(moves) {
 }
 
 // ----------------------------------------------------------------------- io
-const NODE_BUDGET = 20000000;
+const NODE_BUDGET = 30000000;
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 for (const id of readdirSync(I).sort()) {
