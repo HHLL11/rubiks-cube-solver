@@ -561,7 +561,7 @@ function solveCube(root) {
   const ctx = { best: 100, solution: null };
   const viewCubes = VIEWS.map((v) => viewCubeOf(root, v));
   // Pass A: quick upper bound from the guided two-phase search.
-  const ubPerView = 150000;
+  const ubPerView = 200000;
   for (let vi = 0; vi < VIEWS.length; vi++) {
     const viewCtx = { best: ctx.best, solution: null, nodes: 0, budget: ubPerView, abort: false };
     searchView(viewCubes[vi], viewCtx);
@@ -572,8 +572,8 @@ function solveCube(root) {
   }
   // Pass B: collect phase-1 leaves across all views and finish them in
   // increasing order of the lower bound on the total solution length.
-  const p2Ctx = { nodes: 0, budget: 1800000, abort: false };
-  const workCaps = [120000, 120000, 120000, 180000, 180000, 100000, 40000];
+  const p2Ctx = { nodes: 0, budget: 2500000, abort: false };
+  const workCaps = [180000, 180000, 180000, 270000, 270000, 150000, 60000];
   for (let i = 0; i < workCaps.length && i + 9 < ctx.best; i++) {
     const d1 = i + 9;
     if (d1 >= 13 && ctx.best - d1 <= 3) break;
@@ -603,7 +603,7 @@ function solveCube(root) {
       for (let vi = 0; vi < VIEWS.length; vi++) {
         for (let mi = 0; mi < premoves.length; mi++) {
           const start = leaves.length;
-          collectLeaves(shifted[vi][mi], vi, d1, { best: ctx.best - 1 }, leaves, 12000);
+          collectLeaves(shifted[vi][mi], vi, d1, { best: ctx.best - 1 }, leaves, 18000);
           for (let j = start; j < leaves.length; j++) leaves[j].premove = premoves[mi];
         }
       }
